@@ -8,11 +8,18 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import av
 import numpy as np
 
-from src.ml_models.raw_media import read_raw_media
+from src.ml_models import raw_media
+from src.ml_models.raw_media import (
+    probe_video_codec,
+    raw_media_command,
+    read_raw_media,
+    select_nvdec_decoder,
+)
 
 
 @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
@@ -101,6 +108,90 @@ class RawMediaTests(unittest.TestCase):
             path = self.make_clip(directory)
             with self.assertRaises(TimeoutError):
                 read_raw_media(path, timeout=0.00001)
+
+
+@unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
+class DecodeBackendTests(unittest.TestCase):
+    """NVDEC selection, codec probe, and CPU fallback (BM-514).
+
+    These run on CPU-only hosts: NVDEC itself is not exercised, but the codec
+    probe, decoder-selection policy, and the fallback-to-CPU path are.
+    """
+
+    def make_h264(self, directory):
+        path = os.path.join(directory, 'clip.mp4')
+        subprocess.run(
+            ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi',
+             '-i', 'color=c=red:size=64x128:rate=30:duration=0.4',
+             '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=0.4',
+             '-c:v', 'libx264', '-c:a', 'aac', path],
+            check=True, capture_output=True)
+        return path
+
+    def test_probe_reports_codec(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(probe_video_codec(self.make_h264(directory)), 'h264')
+
+    def test_probe_missing_file_returns_none(self):
+        self.assertIsNone(probe_video_codec('/no/such/file.mp4'))
+
+    def test_probe_strips_trailing_comma(self):
+        # ffprobe can report e.g. "hevc," on some inputs; the bare token must map.
+        with mock.patch('subprocess.run') as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout='hevc,\n', stderr='')
+            self.assertEqual(probe_video_codec('x.mp4'), 'hevc')
+
+    def test_command_adds_nvdec_decoder_flags(self):
+        cmd = raw_media_command('clip.mp4', 'h264_cuvid')
+        self.assertIn('-hwaccel', cmd)
+        self.assertEqual(cmd[cmd.index('-c:v')], '-c:v')
+        self.assertEqual(cmd[cmd.index('-hwaccel') + 1], 'cuda')
+        # Decoder/hwaccel must precede the input.
+        self.assertLess(cmd.index('h264_cuvid'), cmd.index('-i'))
+        # CPU command is byte-identical to the pre-BM-514 command.
+        self.assertNotIn('-hwaccel', raw_media_command('clip.mp4'))
+
+    def test_gpu_scale_command_uses_npp_and_stays_on_gpu(self):
+        # Option B: decode + scale on the GPU, single hwdownload to host.
+        cmd = ' '.join(raw_media_command('clip.mp4', 'h264_cuvid', gpu_scale=True))
+        self.assertIn('-hwaccel_output_format cuda', cmd)
+        self.assertIn('scale_npp=-2:640:format=yuv420p,hwdownload', cmd)
+        self.assertNotIn('-vf scale=-2:640 ', cmd)
+        # Option A (default) keeps CPU scaling and no hwdownload.
+        cpu_scale = ' '.join(raw_media_command('clip.mp4', 'h264_cuvid'))
+        self.assertIn('-vf scale=-2:640', cpu_scale)
+        self.assertNotIn('scale_npp', cpu_scale)
+        self.assertNotIn('hwaccel_output_format', cpu_scale)
+
+    def test_selection_honors_backend_and_availability(self):
+        with mock.patch.object(raw_media, 'nvdec_available', return_value=True):
+            self.assertEqual(select_nvdec_decoder('h264'), 'h264_cuvid')
+            self.assertEqual(select_nvdec_decoder('vp9'), 'vp9_cuvid')
+            self.assertIsNone(select_nvdec_decoder('vp8'))  # no Turing NVDEC
+            self.assertIsNone(select_nvdec_decoder(None))
+            with mock.patch.object(raw_media, 'DECODE_BACKEND', 'cpu'):
+                self.assertIsNone(select_nvdec_decoder('h264'))
+        with mock.patch.object(raw_media, 'nvdec_available', return_value=False):
+            self.assertIsNone(select_nvdec_decoder('h264'))
+
+    def test_nvdec_failure_falls_back_to_cpu(self):
+        # Force an NVDEC attempt with a decoder this (CPU) FFmpeg lacks, so the
+        # first attempt fails and the software fallback must still succeed.
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.make_h264(directory)
+            with mock.patch.object(raw_media, 'select_nvdec_decoder', return_value='h264_cuvid'):
+                video, audio, timings = read_raw_media(path)
+        self.assertEqual(video.shape[1:], (640, 320, 3))
+        self.assertEqual(video.dtype, np.uint8)
+        self.assertGreater(len(audio), 0)
+        self.assertEqual(timings['decode_path'], 'cpu')
+        self.assertEqual(timings['decode_codec'], 'h264')
+
+    def test_cpu_path_tags_timings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, timings = read_raw_media(self.make_h264(directory))
+        self.assertEqual(timings['decode_path'], 'cpu')
+        self.assertEqual(timings['decode_codec'], 'h264')
 
 
 if __name__ == '__main__':

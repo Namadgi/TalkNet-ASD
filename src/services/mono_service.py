@@ -275,6 +275,15 @@ class MonoService:
                     read_span.set_attribute("video_frames", len(video))
                     for name, value in timings.items():
                         read_span.set_attribute(name, value)
+                    # Greppable decode-backend line (BM-514): Cloud Run has no
+                    # shell, so this is how we confirm NVDEC vs CPU fallback.
+                    # print (not logging.info) because the root logger sits at
+                    # WARNING in the container, so INFO records never reach stdout.
+                    print(
+                        f"DECODE: path={timings.get('decode_path')} "
+                        f"codec={timings.get('decode_codec')}",
+                        flush=True,
+                    )
                     read_span.set_status(Status(StatusCode.OK))
                     # VP includes download and pipe processing; IP is array assembly.
                     logging.info(f"VP: {time.time() - cur_time - timings['assemble_seconds']:.4f}s")
