@@ -14,7 +14,7 @@ import asyncio
 from typing import Optional, List, Dict, Any, Tuple
 from src.models import GCSRequest, ResponseModel
 from src.ml_models.mono import Mono
-from src.ml_models.raw_media import read_raw_media
+from src.ml_models.raw_media import InvalidMediaError, read_raw_media
 
 # OpenTelemetry imports
 import uuid
@@ -282,7 +282,14 @@ class MonoService:
                     return video, audio
                 except HTTPException:
                     raise
+                except InvalidMediaError as e:
+                    # The upload itself is not decodable media: a client error.
+                    logging.warning(f"Invalid media: {str(e)[:1000]}")
+                    read_span.record_exception(e)
+                    read_span.set_status(Status(StatusCode.ERROR, "Invalid media"))
+                    raise HTTPException(status_code=400, detail="Invalid or unreadable media")
                 except Exception as e:
+                    logging.error(f"Failed to read video data: {type(e).__name__}: {str(e)[:1000]}")
                     read_span.record_exception(e)
                     read_span.set_status(Status(StatusCode.ERROR, "Failed to read video data"))
                     raise HTTPException(status_code=500, detail="Failed to read video data")

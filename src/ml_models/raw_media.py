@@ -27,6 +27,28 @@ FFMPEG_THREADS = os.getenv('ASD_FFMPEG_THREADS', '2')
 # read_video(end_pts=10) includes the frame at exactly 10.0 seconds. Allow
 # FFmpeg one extra frame; filter by PTS below, not by a rounded duration.
 OUTPUT_SECONDS = END_SECONDS + 2 / FPS
+# Packets FFmpeg may hold per output stream before every stream has produced
+# its first packet. FFmpeg 4.2 (the image's Ubuntu 20.04 build) defaults to 128
+# and aborts with "Too many packets buffered" on iPhone Safari WebM, which needs
+# about 240 (BM-570). 4096 is more than all the audio packets in a 10 s clip.
+MAX_MUXING_QUEUE_SIZE = '4096'
+# FFmpeg stderr fragments that mean the uploaded file itself is unreadable,
+# as opposed to a decoder or configuration fault on our side.
+INVALID_INPUT_MARKERS = (
+    'Invalid data found when processing input',
+    'matches no streams',
+    'does not contain any stream',
+    'moov atom not found',
+    'EBML header parsing failed',
+)
+
+
+class InvalidMediaError(ValueError):
+    """The input file is not decodable media with both video and audio."""
+
+
+def _is_invalid_input(detail: str) -> bool:
+    return any(marker in detail for marker in INVALID_INPUT_MARKERS)
 
 
 def raw_media_command(path: str):
@@ -39,6 +61,7 @@ def raw_media_command(path: str):
         '-c:v', 'rawvideo', '-pix_fmt', 'yuv420p',
         '-async', '1', '-ac', '1', '-ar', str(SAMPLE_RATE),
         '-c:a', 'pcm_s16le', '-threads', FFMPEG_THREADS,
+        '-max_muxing_queue_size', MAX_MUXING_QUEUE_SIZE,
         '-t', str(OUTPUT_SECONDS), '-f', 'nut', 'pipe:1',
     ]
     return cmd
@@ -68,7 +91,7 @@ def read_raw_media(path: str, timeout: float = 120) -> Tuple[np.ndarray, np.ndar
         try:
             with av.open(process.stdout, mode='r', format='nut') as container:
                 if not container.streams.video or not container.streams.audio:
-                    raise ValueError('Expected video and audio streams')
+                    raise InvalidMediaError('Expected video and audio streams')
                 for packet in container.demux():
                     for frame in packet.decode():
                         if frame.pts is None:
@@ -97,16 +120,36 @@ def read_raw_media(path: str, timeout: float = 120) -> Tuple[np.ndarray, np.ndar
                 raise TimeoutError('Raw media normalization timed out')
             if returncode:
                 errors.seek(0)
-                raise RuntimeError('FFmpeg raw normalization failed: ' + errors.read(2000).decode(errors='replace'))
-        except Exception as exc:
+                detail = errors.read(2000).decode(errors='replace')
+                error_type = InvalidMediaError if _is_invalid_input(detail) else RuntimeError
+                raise error_type('FFmpeg raw normalization failed: ' + detail)
+        except InvalidMediaError:
             if process.poll() is None:
                 process.kill()
+            raise
+        except Exception as exc:
+            if process.poll() is None:
+                # PyAV usually fails because FFmpeg stopped early; give FFmpeg a
+                # moment to exit so its stderr explains why, then stop it.
+                # Close our end first so an FFmpeg still writing frames gets a
+                # broken pipe and exits at once instead of blocking the wait.
+                process.stdout.close()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
             if expired.is_set():
                 raise TimeoutError('Raw media normalization timed out') from exc
             errors.seek(0)
             detail = errors.read(2000).decode(errors='replace')
             if detail:
-                raise RuntimeError('Raw media read failed: ' + detail) from exc
+                error_type = InvalidMediaError if _is_invalid_input(detail) else RuntimeError
+                # Name the original failure first: when PyAV stopped on its own
+                # check, FFmpeg's stderr ends with a broken pipe from the close
+                # above and would otherwise hide the real cause in the logs.
+                raise error_type(
+                    f'Raw media read failed ({type(exc).__name__}: {exc}); FFmpeg stderr: {detail}'
+                ) from exc
             raise
         finally:
             timer.cancel()
@@ -115,7 +158,7 @@ def read_raw_media(path: str, timeout: float = 120) -> Tuple[np.ndarray, np.ndar
 
     unpacked_at = time.perf_counter()
     if not frames or not audio_parts:
-        raise ValueError('Normalized media contains no video/audio samples')
+        raise InvalidMediaError('Normalized media contains no video/audio samples')
     # Copy once into a contiguous video array and release packet/frame buffers.
     video = np.stack(frames)
     audio = np.zeros(max(offset + len(samples) for offset, samples in audio_parts), dtype=np.int16)
